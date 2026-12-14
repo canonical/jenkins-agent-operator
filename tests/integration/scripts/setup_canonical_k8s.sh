@@ -36,10 +36,32 @@ sudo k8s set \
   load-balancer.cidrs="${VIP_POOL}"
 
 sudo k8s status --wait-ready --timeout 10m
+
+# The load-balancer feature (MetalLB) converges after the node is Ready and
+# "k8s status" reports it as disabled until the deployment is up. Gate on it
+# before declaring the substrate ready.
+lb_ready=false
+for _ in $(seq 1 60); do
+  if sudo k8s status | grep -q "load-balancer:.*enabled"; then
+    lb_ready=true
+    break
+  fi
+  sleep 5
+done
+if [ "${lb_ready}" != "true" ]; then
+  echo "ERROR: load-balancer feature never became enabled" >&2
+  sudo k8s status || true
+  sudo k8s get load-balancer || true
+  exit 1
+fi
+
 sudo k8s kubectl wait \
   --for=condition=Accepted gatewayclass/ck-gateway \
   --timeout=180s
 
+# Hand the kubeconfig to the runner user: "sudo tee" creates it root-owned,
+# and the user must be able to read it for "juju add-k8s" and the tests.
 mkdir -p "${HOME}/.kube"
 sudo k8s config | sudo tee "${HOME}/.kube/config" >/dev/null
+sudo chown "$(id -u):$(id -g)" "${HOME}/.kube/config"
 chmod 600 "${HOME}/.kube/config"
