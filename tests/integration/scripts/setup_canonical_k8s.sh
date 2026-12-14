@@ -8,6 +8,13 @@
 set -euo pipefail
 
 K8S_CHANNEL="${K8S_CHANNEL:-1.36-classic/stable}"
+# The self-hosted runner may already run another containerd (e.g. Docker) at
+# the default paths, which makes "k8s bootstrap" fail its pre-init checks. A
+# dedicated base directory lets the Canonical Kubernetes containerd coexist
+# with it (supported since Canonical Kubernetes 1.36). It must live on a
+# persistent filesystem: a tmpfs base directory would break the cluster on
+# reboot.
+CONTAINERD_BASE_DIR="${CONTAINERD_BASE_DIR:-/opt/ck8s-containerd}"
 VIP_INTERFACE="dummy0"
 VIP_HOST_ADDRESS="198.18.0.1/24"
 VIP_POOL="${VIP_POOL:-198.18.0.10-198.18.0.20}"
@@ -21,7 +28,7 @@ sudo ip link set "${VIP_INTERFACE}" up
 ip address show "${VIP_INTERFACE}"
 
 sudo snap install k8s --classic --channel="${K8S_CHANNEL}"
-sudo k8s bootstrap
+sudo k8s bootstrap --containerd-base-dir "${CONTAINERD_BASE_DIR}"
 sudo k8s enable network dns local-storage gateway load-balancer
 sudo k8s set \
   load-balancer.enabled=true \
