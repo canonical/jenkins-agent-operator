@@ -75,14 +75,17 @@ config:
       type: string
       default: ""
       description: |
-        Space-separated list of labels to be assigned to the agent in Jenkins. If not set it will
-        default to the agent's hardware identifier, e.g.: 'x86_64'
+        Deprecated: This option is used only to initialize the Jenkins node label when the node
+        is first registered. Changes after registration do not update the existing Jenkins node.
+        Space-separated list of labels to assign to the agent in Jenkins. If not set it defaults
+        to the agent's hardware identifier, e.g.: 'x86_64'.
     jenkins_agent_executors:
       type: int
       default: 0
       description: |
-        Number of executors available on the Jenkins agent. If set to 0, the number of CPU cores
-        on the machine is used.
+        Deprecated: This option is used only to initialize the number of executors when the
+        Jenkins node is first registered. Changes after registration do not update the existing
+        Jenkins node. If set to 0, the number of CPU cores on the machine is used.
     agent_user:
       type: string
       default: jenkins

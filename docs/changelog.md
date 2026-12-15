@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/).
 
 Each revision is versioned by the date of the revision.
 
+## 2026-12-15
+
+- Deprecate `jenkins_agent_labels` and `jenkins_agent_executors` as initial node configuration
+  values. They are applied only when the Jenkins node is first registered; later configuration
+  changes do not update existing nodes.
+
 ## 2026-10-14
 
 - Add a CC008-compliant Terraform charm module at `terraform/charm`, wired to
