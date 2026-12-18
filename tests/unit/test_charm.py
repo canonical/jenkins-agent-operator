@@ -907,3 +907,26 @@ def test_migrate_runtime_directory_action_reports_restart_error(
     assert reset_mock.call_count == 2
     migration_mock.assert_called_once_with(home)
     restart_mock.assert_called_once_with()
+
+
+def test_config_changed_publishes_configured_initial_node_values(
+    harness_with_agent_relation: ops.testing.Harness, service_mocks: SimpleNamespace
+):
+    """Publish configured labels and executors for future node creation."""
+    harness = harness_with_agent_relation
+    harness.update_config(
+        {
+            "jenkins_agent_labels": "arm64 medium",
+            "jenkins_agent_executors": 4,
+        }
+    )
+    harness.begin()
+    charm: JenkinsAgentCharm = harness.charm
+    relation = harness.model.get_relation(charm_state.AGENT_RELATION)
+    assert relation
+
+    charm.on.config_changed.emit()
+
+    relation_data = harness.get_relation_data(relation.id, app_or_unit="jenkins-agent/0")
+    assert relation_data["labels"] == "arm64 medium"
+    assert relation_data["executors"] == "4"
