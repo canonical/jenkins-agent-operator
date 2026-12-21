@@ -5,12 +5,14 @@
 
 import json
 import logging
+import os
 import platform
 import socket
 import textwrap
 import time
 import typing
 from dataclasses import dataclass
+from urllib.parse import urlparse
 
 import docker
 import jenkinsapi
@@ -19,6 +21,22 @@ import pytest
 
 from tests.integration import JENKINS_AGENT_EXECUTORS
 
+from .gateway import (
+    JENKINS_AGENT_HOSTNAME,
+    JENKINS_UI_HOSTNAME,
+    GatewayEndpoint,
+    GatewayEndpoints,
+    deploy_agent_relay,
+    deploy_certificates,
+    deploy_gateway,
+    install_runner_hosts,
+    model_namespace,
+    new_gateway_client,
+    prepare_external_agent_unit,
+    wait_for_gateway_vip,
+    wait_for_login_page,
+)
+
 logger = logging.getLogger(__name__)
 
 JENKINS_APPLICATION_NAME = "jenkins-k8s"
@@ -26,12 +44,20 @@ JENKINS_AGENT_APPLICATION_NAME = "jenkins-agent"
 JENKINS_AGENT_HOME = "/srv/jenkins-agent"
 JENKINS_AGENT_USER = "jenkins-agent-test"
 ANY_CHARM_APPLICATION_NAME = "any-charm"
+# Controller names are overridable so the suite can run against an existing
+# testbed (for example `concierge-k8s`/`concierge-lxd`) instead of only CI.
+K8S_CONTROLLER_NAME = os.environ.get("JENKINS_K8S_CONTROLLER", "ck8s")
+LXD_CONTROLLER_NAME = os.environ.get("JENKINS_LXD_CONTROLLER", "localhost")
+UI_GATEWAY_APPLICATION_NAME = "jenkins-ui-gateway"
+AGENT_GATEWAY_APPLICATION_NAME = "jenkins-agent-gateway"
+CERTIFICATES_APPLICATION_NAME = "self-signed-certificates"
 SECONDS_PER_MINUTE = 60
 JENKINS_DEPLOY_TIMEOUT = 25 * SECONDS_PER_MINUTE
 AGENT_DEPLOY_TIMEOUT = 20 * SECONDS_PER_MINUTE
 ANY_CHARM_DEPLOY_TIMEOUT = 15 * SECONDS_PER_MINUTE
-TRAEFIK_DEPLOY_TIMEOUT = 10 * SECONDS_PER_MINUTE
-INGRESS_DEPLOY_TIMEOUT = 5 * SECONDS_PER_MINUTE
+GATEWAY_DEPLOY_TIMEOUT = 20 * SECONDS_PER_MINUTE
+GATEWAY_READY_TIMEOUT = 15 * SECONDS_PER_MINUTE
+GATEWAY_VIP_POLL_INTERVAL = 5
 DOCKER_HEALTH_RETRIES = 10
 DOCKER_HEALTH_INTERVAL = 1
 
@@ -41,7 +67,9 @@ def charm_fixture(request: pytest.FixtureRequest) -> str:
     """The path to charm."""
     charm = request.config.getoption("--charm-file")
     assert charm, "Charm file not provided"
-    return charm
+    # An absolute path stops Juju treating the argument as a charm name, which
+    # is ambiguous when a same-named charm also exists on CharmHub.
+    return os.path.abspath(charm)
 
 
 @pytest.fixture(scope="module", name="keep_models")
@@ -52,8 +80,8 @@ def keep_models_fixture(request: pytest.FixtureRequest):
 
 @pytest.fixture(scope="module", name="juju")
 def juju_fixture(keep_models: bool):
-    """The Jubilant Juju object."""
-    with jubilant.temp_model(keep=keep_models) as juju:
+    """The LXD model that hosts the machine agent."""
+    with jubilant.temp_model(controller=LXD_CONTROLLER_NAME, keep=keep_models) as juju:
         yield juju
 
 
@@ -78,14 +106,14 @@ def arch_fixture():
     raise NotImplementedError(f"Unimplemented arch {arch}")
 
 
-@pytest.fixture(scope="module", name="microk8s_juju")
-def microk8s_juju_fixture(use_docker: bool, keep_models: bool):
-    """The Jubilant Juju object."""
+@pytest.fixture(scope="module", name="k8s_juju")
+def k8s_juju_fixture(use_docker: bool, keep_models: bool):
+    """The Canonical Kubernetes model that hosts the Jenkins server."""
     if use_docker:
         yield None
         return
 
-    with jubilant.temp_model(controller="microk8s", keep=keep_models) as juju:
+    with jubilant.temp_model(controller=K8S_CONTROLLER_NAME, keep=keep_models) as juju:
         yield juju
 
 
@@ -98,12 +126,14 @@ class JenkinsServer:
         port: Server port.
         username: Server admin username.
         password: Server admin password.
+        gateway: Gateway API endpoints, when the server runs on Kubernetes.
     """
 
     address: str
     username: str
     password: str
     port: str = "8080"
+    gateway: GatewayEndpoints | None = None
 
 
 def _get_juju_jenkins_server_password(juju: jubilant.Juju, application: str):
@@ -114,43 +144,115 @@ def _get_juju_jenkins_server_password(juju: jubilant.Juju, application: str):
     return password
 
 
-def _deploy_jenkins_server_juju(agent_juju: jubilant.Juju, microk8s_juju: jubilant.Juju):
-    """Deploy Jenkins k8s server as agent relation provider."""
-    microk8s_juju.deploy(JENKINS_APPLICATION_NAME, channel="latest/edge")
-    microk8s_juju.wait(jubilant.all_active, timeout=JENKINS_DEPLOY_TIMEOUT)
+def _deploy_gateways(k8s_juju: jubilant.Juju) -> None:
+    """Deploy the UI and agent-discovery Gateways with a shared self-signed CA."""
+    deploy_certificates(k8s_juju)
+    deploy_gateway(k8s_juju, UI_GATEWAY_APPLICATION_NAME, JENKINS_UI_HOSTNAME)
+    deploy_gateway(k8s_juju, AGENT_GATEWAY_APPLICATION_NAME, JENKINS_AGENT_HOSTNAME)
+    k8s_juju.integrate(
+        f"{UI_GATEWAY_APPLICATION_NAME}:certificates",
+        f"{CERTIFICATES_APPLICATION_NAME}:certificates",
+    )
+    k8s_juju.integrate(
+        f"{AGENT_GATEWAY_APPLICATION_NAME}:certificates",
+        f"{CERTIFICATES_APPLICATION_NAME}:certificates",
+    )
+    k8s_juju.wait(jubilant.all_active, timeout=GATEWAY_DEPLOY_TIMEOUT)
+
+
+def _proxied_gateway_url(k8s_juju: jubilant.Juju, application: str) -> str:
+    """Read the URL published by a Gateway API Integrator application.
+
+    The URL is published once the ingress relation reconciles, so poll briefly
+    rather than assuming a single action call is enough.
+    """
+    deadline = time.monotonic() + GATEWAY_READY_TIMEOUT
+    last_proxied: dict = {}
+    while time.monotonic() < deadline:
+        result = k8s_juju.run(f"{application}/0", "get-proxied-endpoints")
+        last_proxied = json.loads(result.results["proxied-endpoints"])
+        try:
+            return last_proxied[JENKINS_APPLICATION_NAME]["url"]
+        except (KeyError, TypeError):
+            time.sleep(GATEWAY_VIP_POLL_INTERVAL)
+    raise AssertionError(
+        f"Gateway {application} did not publish a URL for {JENKINS_APPLICATION_NAME}: "
+        f"{last_proxied!r}"
+    )
+
+
+def _resolve_gateway_endpoints(k8s_juju: jubilant.Juju) -> GatewayEndpoints:
+    """Read the dynamically allocated VIP and URL for each Gateway."""
+    namespace = model_namespace(k8s_juju)
+    ui = GatewayEndpoint(
+        application=UI_GATEWAY_APPLICATION_NAME,
+        hostname=JENKINS_UI_HOSTNAME,
+        vip=wait_for_gateway_vip(
+            UI_GATEWAY_APPLICATION_NAME, namespace, timeout=GATEWAY_READY_TIMEOUT
+        ),
+        url=_proxied_gateway_url(k8s_juju, UI_GATEWAY_APPLICATION_NAME),
+    )
+    agent = GatewayEndpoint(
+        application=AGENT_GATEWAY_APPLICATION_NAME,
+        hostname=JENKINS_AGENT_HOSTNAME,
+        vip=wait_for_gateway_vip(
+            AGENT_GATEWAY_APPLICATION_NAME, namespace, timeout=GATEWAY_READY_TIMEOUT
+        ),
+        url=_proxied_gateway_url(k8s_juju, AGENT_GATEWAY_APPLICATION_NAME),
+    )
+    endpoints = GatewayEndpoints(ui=ui, agent=agent)
+    install_runner_hosts(endpoints.all())
+    return endpoints
+
+
+def _deploy_jenkins_server_juju(
+    agent_juju: jubilant.Juju, k8s_juju: jubilant.Juju
+) -> JenkinsServer:
+    """Deploy Jenkins on Canonical K8s and expose it through Gateway API."""
+    _deploy_gateways(k8s_juju)
+    k8s_juju.deploy(JENKINS_APPLICATION_NAME, channel="latest/edge")
+    k8s_juju.wait(jubilant.all_active, timeout=JENKINS_DEPLOY_TIMEOUT)
     unit_status = (
-        microk8s_juju.status()
-        .get_units(JENKINS_APPLICATION_NAME)
-        .get(f"{JENKINS_APPLICATION_NAME}/0")
+        k8s_juju.status().get_units(JENKINS_APPLICATION_NAME).get(f"{JENKINS_APPLICATION_NAME}/0")
     )
     assert unit_status, f"Unit status not found for {JENKINS_APPLICATION_NAME}"
     password = _get_juju_jenkins_server_password(
-        juju=microk8s_juju, application=JENKINS_APPLICATION_NAME
+        juju=k8s_juju, application=JENKINS_APPLICATION_NAME
     )
-    microk8s_model = microk8s_juju.model
-    assert microk8s_model, "microk8s model not found"
-    microk8s_model_name = microk8s_model.removeprefix("microk8s:")
-    microk8s_juju.cli(
+    k8s_model = k8s_juju.model
+    assert k8s_model, "Kubernetes model not found"
+    k8s_model_name = k8s_model.removeprefix(f"{K8S_CONTROLLER_NAME}:")
+    k8s_juju.cli(
         "offer",
         "--controller",
-        "microk8s",
-        f"{microk8s_model_name}.{JENKINS_APPLICATION_NAME}:agent",
+        K8S_CONTROLLER_NAME,
+        f"{k8s_model_name}.{JENKINS_APPLICATION_NAME}:agent",
         JENKINS_APPLICATION_NAME,
         include_model=False,
     )
-    agent_juju.cli(
-        "consume", f"microk8s:{microk8s_model_name}.{JENKINS_APPLICATION_NAME}", include_model=True
+    agent_juju.consume(f"{K8S_CONTROLLER_NAME}:{k8s_model_name}.{JENKINS_APPLICATION_NAME}")
+    k8s_juju.integrate(
+        f"{JENKINS_APPLICATION_NAME}:ingress",
+        f"{UI_GATEWAY_APPLICATION_NAME}:gateway",
     )
-    # The following has a bug where the controller is prefixed and Juju will error out such as
-    # ERROR model name "microk8s:jubilant-fbaddf08" not valid
-    # agent_juju.offer(
-    #     f"{juju.model}.{JENKINS_APPLICATION_NAME}",
-    #     controller="microk8s",
-    #     endpoint="agent",
-    #     name=offer_name,
-    # )
-    agent_juju.consume(f"{microk8s_juju.model}.{JENKINS_APPLICATION_NAME}")
-    return JenkinsServer(address=unit_status.address, username="admin", password=password)
+    k8s_juju.integrate(
+        f"{JENKINS_APPLICATION_NAME}:agent-discovery-ingress",
+        f"{AGENT_GATEWAY_APPLICATION_NAME}:gateway",
+    )
+    k8s_juju.wait(jubilant.all_active, timeout=GATEWAY_READY_TIMEOUT)
+    gateway = _resolve_gateway_endpoints(k8s_juju)
+    # The Jenkins pod reports active (Juju/Pebble) while the JVM still returns
+    # 503 during warm-up. Gate on the app actually serving the login page so
+    # every client built from this fixture -- jenkins_client polls on
+    # construction, and the gateway clients too -- gets a warm Jenkins instead
+    # of racing its startup.
+    wait_for_login_page(gateway.ui)
+    return JenkinsServer(
+        address=unit_status.address,
+        username="admin",
+        password=password,
+        gateway=gateway,
+    )
 
 
 def _deploy_jenkins_server_docker():
@@ -192,41 +294,115 @@ def _deploy_jenkins_server_docker():
     return JenkinsServer(address=str(host_ip_addr), username="", password="")  # nosec: B106
 
 
+@pytest.fixture(scope="module", name="jenkins_server")
+def jenkins_server_fixture(
+    juju: jubilant.Juju, k8s_juju: jubilant.Juju | None, use_docker: bool
+) -> JenkinsServer:
+    """Deploy the Jenkins server used by the suite."""
+    system_arch = platform.uname().processor
+    logger.info("system arch: %s", system_arch)
+    if use_docker:
+        logger.info("Deploying Jenkins server via Docker: %s", system_arch)
+        return _deploy_jenkins_server_docker()
+    if k8s_juju is None:
+        raise RuntimeError("A Kubernetes controller is required when not using Docker")
+    logger.info("Deploying Jenkins server via Juju: %s", system_arch)
+    return _deploy_jenkins_server_juju(agent_juju=juju, k8s_juju=k8s_juju)
+
+
 @pytest.fixture(scope="module", name="jenkins_client")
-def jenkins_client_fixture(juju: jubilant.Juju, microk8s_juju: jubilant.Juju, use_docker: bool):
-    """The Jenkins server client."""
-    system_attribs = platform.uname()
-    logger.info("system arch: %s", system_attribs.processor)
-
-    if not use_docker:
-        logger.info("Deploying Jenkins server via Juju: %s", system_attribs.processor)
-        server = _deploy_jenkins_server_juju(agent_juju=juju, microk8s_juju=microk8s_juju)
-        logger.info(
-            "Jenkins client endpoint: source=juju-unit host=%s port=%s",
-            server.address,
-            server.port,
+def jenkins_client_fixture(
+    jenkins_server: JenkinsServer, use_docker: bool
+) -> jenkinsapi.jenkins.Jenkins:
+    """The Jenkins server client, addressed directly at the unit."""
+    if use_docker:
+        client = jenkinsapi.jenkins.Jenkins(
+            baseurl=f"http://{jenkins_server.address}:{jenkins_server.port}"
         )
-        return jenkinsapi.jenkins.Jenkins(
-            baseurl=f"http://{server.address}:{server.port}",
-            username=server.username,
-            password=server.password,
-        )
+        client.safe_restart()
+        return client
 
-    logger.info("Deploying Jenkins server via Docker: %s", system_attribs.processor)
-    server = _deploy_jenkins_server_docker()
-    logger.info(
-        "Jenkins client endpoint: source=docker-host host=%s port=%s",
-        server.address,
-        server.port,
+    # Jenkins serves under the ingress path prefix (set via --prefix), so direct
+    # unit access must include it or the API returns 404.
+    prefix = ""
+    if jenkins_server.gateway is not None:
+        prefix = urlparse(jenkins_server.gateway.ui.url).path
+    return jenkinsapi.jenkins.Jenkins(
+        baseurl=f"http://{jenkins_server.address}:{jenkins_server.port}{prefix}",
+        username=jenkins_server.username,
+        password=jenkins_server.password,
     )
-    client = jenkinsapi.jenkins.Jenkins(baseurl=f"http://{server.address}:{server.port}")
-    client.safe_restart()
-    return client
+
+
+@pytest.fixture(scope="module", name="gateway_endpoints")
+def gateway_endpoints_fixture(jenkins_server: JenkinsServer) -> GatewayEndpoints | None:
+    """The dynamically allocated Gateway endpoints, when on Kubernetes."""
+    return jenkins_server.gateway
+
+
+@pytest.fixture(scope="module", name="gateway_ui_client")
+def gateway_ui_client_fixture(
+    jenkins_server: JenkinsServer, gateway_endpoints: GatewayEndpoints | None
+) -> jenkinsapi.jenkins.Jenkins:
+    """A Jenkins client routed through the public UI Gateway."""
+    if gateway_endpoints is None:
+        pytest.skip("Gateway API ingress requires a Juju-deployed Jenkins server")
+    return new_gateway_client(
+        gateway_endpoints.ui, jenkins_server.username, jenkins_server.password
+    )
+
+
+@pytest.fixture(scope="module", name="gateway_agent_client")
+def gateway_agent_client_fixture(
+    jenkins_server: JenkinsServer, gateway_endpoints: GatewayEndpoints | None
+) -> jenkinsapi.jenkins.Jenkins:
+    """A Jenkins client routed through the agent-discovery Gateway."""
+    if gateway_endpoints is None:
+        pytest.skip("Gateway API ingress requires a Juju-deployed Jenkins server")
+    return new_gateway_client(
+        gateway_endpoints.agent, jenkins_server.username, jenkins_server.password
+    )
+
+
+@pytest.fixture(scope="module", name="agent_gateway_relay")
+def agent_gateway_relay_fixture(
+    k8s_juju: jubilant.Juju | None,
+    gateway_endpoints: GatewayEndpoints | None,
+):
+    """Deploy the in-cluster relay in front of the agent Gateway VIP.
+
+    The relay is required because the LXD agent container cannot reach the
+    Gateway VIP directly -- see gateway.py's relay documentation block for the
+    full substrate explanation (MetalLB does not announce Gateway VIPs and the
+    Cilium datapath does not deliver bridge-origin traffic to the Gateway's
+    Envoy). The relay is a normal in-cluster Deployment+Service, so it is torn
+    down automatically with the model. It yields the relay's ClusterIP -- a
+    real-backend service reachable from LXD -- or ``None`` on the Docker lane,
+    which has no Gateway VIP.
+    """
+    if gateway_endpoints is None:
+        yield None
+        return
+    assert k8s_juju is not None
+    namespace = model_namespace(k8s_juju)
+    cluster_ip = deploy_agent_relay(namespace, gateway_endpoints.agent.vip)
+    logger.info(
+        "agent gateway relay: ClusterIP %s -> Gateway VIP %s",
+        cluster_ip,
+        gateway_endpoints.agent.vip,
+    )
+    yield cluster_ip
 
 
 @pytest.fixture(scope="module", name="jenkins_agent_application", params=["ubuntu@24.04"])
 def jenkins_agent_application_fixture(
-    juju: jubilant.Juju, charm: str, request: typing.Any, arch: str
+    juju: jubilant.Juju,
+    charm: str,
+    request: typing.Any,
+    arch: str,
+    gateway_endpoints: GatewayEndpoints | None,
+    k8s_juju: jubilant.Juju | None,
+    agent_gateway_relay: str | None,
 ):
     """Build and deploy the charm."""
     juju.deploy(
@@ -245,6 +421,20 @@ def jenkins_agent_application_fixture(
         constraints={"arch": arch},
     )
     juju.wait(jubilant.all_agents_idle, timeout=AGENT_DEPLOY_TIMEOUT)
+    if gateway_endpoints is not None:
+        # The Gateways serve self-signed certificates; map their hostnames and
+        # trust the test CA on the agent unit before it ever connects. The agent
+        # reaches jenkins-agent.local through the in-cluster relay because the
+        # raw Gateway VIP is not routable from the LXD agent container.
+        assert k8s_juju is not None
+        prepare_external_agent_unit(
+            juju,
+            k8s_juju,
+            JENKINS_AGENT_APPLICATION_NAME,
+            gateway_endpoints.all(),
+            gateway_endpoints.ui,
+            relay_cluster_ip=agent_gateway_relay,
+        )
     return JENKINS_AGENT_APPLICATION_NAME
 
 
@@ -340,59 +530,3 @@ def jenkins_agent_requirer_fixture(
     )
     juju.wait(jubilant.all_agents_idle, timeout=ANY_CHARM_DEPLOY_TIMEOUT)
     return ANY_CHARM_APPLICATION_NAME
-
-
-@pytest.fixture(scope="module", name="traefik_k8s_application")
-def traefik_k8s_application_fixture(use_docker: bool, microk8s_juju: jubilant.Juju):
-    """Deploy traefik-k8s charm on microk8s controller.
-
-    This fixture is only used for amd64 integration tests. Non-amd64 architectures
-    (arm64, s390x, ppc64le) run with --use-docker flag and skip Traefik deployment
-    to avoid microk8s setup issues.
-
-    Returns:
-        The traefik-k8s application name, or skips the test if using Docker.
-    """
-    if use_docker:
-        # Traefik ingress test is not supported with Docker Jenkins deployment
-        pytest.skip("Traefik ingress test requires Juju-deployed Jenkins server")
-
-    logger.info("Deploying traefik-k8s for ingress testing...")
-    microk8s_juju.deploy(
-        "traefik-k8s",
-        app="traefik-k8s",
-        channel="latest/stable",
-        trust=True,
-    )
-    microk8s_juju.wait(jubilant.all_active, timeout=TRAEFIK_DEPLOY_TIMEOUT)
-    logger.info("traefik-k8s deployed successfully")
-    return "traefik-k8s"
-
-
-@pytest.fixture(scope="module", name="ingressed_jenkins_server")
-def ingressed_jenkins_server_fixture(
-    jenkins_client: jenkinsapi.jenkins.Jenkins,
-    traefik_k8s_application: str,
-    microk8s_juju: jubilant.Juju,
-):
-    """Jenkins server with traefik ingress configured.
-
-    Integrates jenkins-k8s with traefik-k8s to provide HTTP-only ingress access,
-    which is the scenario that requires -webSocket flag (issue #165).
-
-    Returns:
-        The jenkins-k8s application name with traefik ingress configured.
-    """
-    if not traefik_k8s_application:
-        # Should not reach here due to skip in traefik_k8s_application fixture
-        pytest.skip("Traefik not deployed")
-
-    logger.info("Configuring traefik ingress for jenkins-k8s...")
-    # Integrate jenkins-k8s:ingress with traefik-k8s:ingress for HTTP ingress
-    # Note: jenkins-k8s has multiple ingress endpoints, we use the main 'ingress' endpoint
-    microk8s_juju.integrate(
-        f"{JENKINS_APPLICATION_NAME}:ingress", f"{traefik_k8s_application}:ingress"
-    )
-    microk8s_juju.wait(jubilant.all_active, timeout=INGRESS_DEPLOY_TIMEOUT)
-    logger.info("Traefik ingress configured for jenkins-k8s")
-    return JENKINS_APPLICATION_NAME

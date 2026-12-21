@@ -9,6 +9,7 @@ import re
 import textwrap
 import time
 from typing import Any, cast
+from urllib.parse import urlparse
 
 import jenkinsapi.build
 import jenkinsapi.custom_exceptions
@@ -31,6 +32,13 @@ from tenacity import (
 
 from charm_state import DEFAULT_AGENT_USER
 from tests.integration import JENKINS_AGENT_EXECUTORS
+
+from .gateway import (
+    GatewayEndpoints,
+    is_test_vip,
+    prepare_external_agent_unit,
+    wait_for_login_page,
+)
 
 logger = logging.getLogger()
 
@@ -129,65 +137,6 @@ def active_agent_fixture(
     )
     juju.wait(jubilant.all_active, timeout=WAIT_ACTIVE_TIMEOUT)
     return jenkins_agent_application
-
-
-@retry(
-    retry=retry_if_exception_type(
-        (jenkinsapi.custom_exceptions.JenkinsAPIException, requests.exceptions.RequestException)
-    ),
-    stop=stop_after_attempt(10),
-    wait=wait_fixed(RETRY_INTERVAL),
-    reraise=True,
-)
-def _initialize_client(url: str, password: str) -> jenkinsapi.jenkins.Jenkins:
-    """Initialize a Jenkins API client, retrying until the server is ready."""
-    return jenkinsapi.jenkins.Jenkins(baseurl=url, username="admin", password=password, timeout=60)
-
-
-_PROXIED_SERVER_RETRY_ERRORS = (CLIError, KeyError, TypeError, ValueError)
-
-
-@retry(
-    retry=retry_if_exception_type(_PROXIED_SERVER_RETRY_ERRORS),
-    stop=stop_after_attempt(12),
-    wait=wait_fixed(RETRY_INTERVAL),
-    reraise=True,
-)
-def _proxied_server_url(microk8s_juju: jubilant.Juju, traefik_k8s_application: str) -> str:
-    """Return the Jenkins URL once Traefik exposes a ready backend."""
-    result = microk8s_juju.run(f"{traefik_k8s_application}/0", "show-proxied-endpoints")
-    proxied = json.loads(result.results["proxied-endpoints"])
-    try:
-        url = proxied[JENKINS_APPLICATION_NAME]["url"]
-    except (KeyError, TypeError) as exc:
-        available = sorted(proxied) if isinstance(proxied, dict) else []
-        logger.info(
-            "Jenkins endpoint is not ready through %s; available proxied endpoints: %s",
-            traefik_k8s_application,
-            available,
-        )
-        raise KeyError(JENKINS_APPLICATION_NAME) from exc
-    if not isinstance(url, str) or not url:
-        raise ValueError("Jenkins proxied endpoint has no URL")
-    return url
-
-
-def _fresh_server_client(
-    microk8s_juju: jubilant.Juju, traefik_k8s_application: str
-) -> jenkinsapi.jenkins.Jenkins:
-    """Build a Jenkins client routed through the stable Traefik ingress.
-
-    The pod IP is ephemeral and the pod has a transient not-ready window when
-    restarted (it briefly 404s rather than refusing). Traefik only routes to
-    ready backends, so it is the stable target. Retry the endpoint lookup to
-    absorb any residual relation/readiness race.
-    """
-    url = _proxied_server_url(microk8s_juju, traefik_k8s_application)
-    admin_result = microk8s_juju.run(f"{JENKINS_APPLICATION_NAME}/0", "get-admin-password")
-    password = admin_result.results.get("password", "")
-    assert password, "Failed to get admin password"
-
-    return _initialize_client(url, password)
 
 
 def test_wait_for_build_retries_transient_queue_error():
@@ -364,36 +313,6 @@ def test_service_process_user_retries_when_main_pid_exits():
     )
 
 
-def test_proxied_server_url_retries_until_jenkins_endpoint_is_ready():
-    """
-    Arrange: the first Traefik action response has no Jenkins endpoint.
-    Act: resolve the proxied server URL through the retry wrapper.
-    Assert: the endpoint is retried and the eventual URL is returned.
-    """
-
-    class Result:
-        def __init__(self, endpoints: dict[str, dict[str, str]]):
-            self.results = {"proxied-endpoints": json.dumps(endpoints)}
-
-    class Juju:
-        def __init__(self):
-            self.call_count = 0
-
-        def run(self, *_args):
-            self.call_count += 1
-            if self.call_count == 1:
-                return Result({})
-            return Result({JENKINS_APPLICATION_NAME: {"url": "http://jenkins.example"}})
-
-    juju = Juju()
-    url = cast(Any, _proxied_server_url).retry_with(
-        stop=stop_after_attempt(2), wait=wait_fixed(NO_WAIT)
-    )(microk8s_juju=juju, traefik_k8s_application="traefik-k8s")
-
-    assert url == "http://jenkins.example"
-    assert juju.call_count == 2
-
-
 def _run_job(*, job: jenkinsapi.job.Job, expected_status: str = "SUCCESS") -> tuple[int, str]:
     """Run one job and return its build number and console output."""
     queue_item = job.invoke()
@@ -525,7 +444,13 @@ def test_agent_relation(
     assert node.get_config_element("remoteFS") == JENKINS_AGENT_HOME
     if not use_docker:
         assert node.poll(tree="numExecutors")["numExecutors"] == JENKINS_AGENT_EXECUTORS
-    assert all(node.is_online() for node in jenkins_client.get_nodes().values())
+    # The jenkins-k8s controller runs with numExecutors=0 and its Built-In Node
+    # is offline by design (a security posture from the charm's JCasC), so
+    # assert the agent node -- the subject of this test -- is online rather than
+    # requiring every node, including the controller, to be online.
+    assert jenkins_client.get_node(agent_name).is_online(), (
+        f"Agent node {agent_name} should be online"
+    )
 
     assert_job_success(
         client=jenkins_client,
@@ -672,15 +597,16 @@ def _log_agent_service_state(juju: jubilant.Juju, unit_name: str, phase: str) ->
         )
 
 
-@pytest.mark.usefixtures("ingressed_jenkins_server")
 def test_agent_upgrades_from_revision_265(
     charm: str,
     arch: str,
     use_docker: bool,
     jenkins_agent_requirer: str,
     juju: jubilant.Juju,
-    microk8s_juju: jubilant.Juju,
-    traefik_k8s_application: str,
+    k8s_juju: jubilant.Juju,
+    gateway_ui_client: jenkinsapi.jenkins.Jenkins,
+    gateway_endpoints: GatewayEndpoints | None,
+    agent_gateway_relay: str | None,
 ):
     """
     Arrange: deploy one root-running revision 265 agent with a real Jenkins workspace.
@@ -693,7 +619,7 @@ def test_agent_upgrades_from_revision_265(
         pytest.skip("Charmhub revision 265 is tested only on amd64")
 
     # Keep the Jenkins server stable; the agent upgrade is the behavior under test.
-    jenkins_client = _fresh_server_client(microk8s_juju, traefik_k8s_application)
+    jenkins_client = gateway_ui_client
     juju.deploy(
         "jenkins-agent",
         app=LEGACY_AGENT_APPLICATION_NAME,
@@ -707,6 +633,15 @@ def test_agent_upgrades_from_revision_265(
     juju.wait(
         lambda status: jubilant.all_agents_idle(status, LEGACY_AGENT_APPLICATION_NAME),
         timeout=WAIT_LONG_TIMEOUT,
+    )
+    assert gateway_endpoints is not None, "Gateway API endpoints are required for Juju tests"
+    prepare_external_agent_unit(
+        juju,
+        k8s_juju,
+        LEGACY_AGENT_APPLICATION_NAME,
+        gateway_endpoints.all(),
+        gateway_endpoints.ui,
+        relay_cluster_ip=agent_gateway_relay,
     )
     unit_name = _unit_name(juju, LEGACY_AGENT_APPLICATION_NAME)
     juju.integrate(jenkins_agent_requirer, LEGACY_AGENT_APPLICATION_NAME)
@@ -850,7 +785,7 @@ def test_agent_reconnects_after_server_refresh(
     jenkins_client: jenkinsapi.jenkins.Jenkins,
     active_agent: str,
     juju: jubilant.Juju,
-    microk8s_juju: jubilant.Juju,
+    k8s_juju: jubilant.Juju,
     use_docker: bool,
 ):
     """
@@ -872,26 +807,26 @@ def test_agent_reconnects_after_server_refresh(
 
     # Refresh the Jenkins server charm to trigger pod restart and IP change.
     logger.info("Refreshing Jenkins server charm to trigger pod restart...")
-    microk8s_juju.cli("refresh", JENKINS_APPLICATION_NAME, "--channel", "latest/edge")
-    microk8s_juju.wait(jubilant.all_agents_idle, timeout=WAIT_ACTIVE_TIMEOUT)
-    microk8s_juju.wait(jubilant.all_active, timeout=WAIT_ACTIVE_TIMEOUT)
+    k8s_juju.cli("refresh", JENKINS_APPLICATION_NAME, "--channel", "latest/edge")
+    k8s_juju.wait(jubilant.all_agents_idle, timeout=WAIT_ACTIVE_TIMEOUT)
+    k8s_juju.wait(jubilant.all_active, timeout=WAIT_ACTIVE_TIMEOUT)
 
     # The server may have a new IP. Re-create the client with the new address.
     unit_status = (
-        microk8s_juju.status()
-        .get_units(JENKINS_APPLICATION_NAME)
-        .get(f"{JENKINS_APPLICATION_NAME}/0")
+        k8s_juju.status().get_units(JENKINS_APPLICATION_NAME).get(f"{JENKINS_APPLICATION_NAME}/0")
     )
     assert unit_status, "Jenkins server unit not found after refresh"
     new_address = unit_status.address
     logger.info("Jenkins server new address after refresh: %s", new_address)
 
-    result = microk8s_juju.run(f"{JENKINS_APPLICATION_NAME}/0", "get-admin-password")
+    result = k8s_juju.run(f"{JENKINS_APPLICATION_NAME}/0", "get-admin-password")
     password = result.results.get("password", "")
     assert password, "Failed to get admin password after refresh"
 
+    # Jenkins serves under the ingress path prefix, which survives the refresh.
+    prefix = urlparse(jenkins_client.base_server_url()).path
     new_client = jenkinsapi.jenkins.Jenkins(
-        baseurl=f"http://{new_address}:8080",
+        baseurl=f"http://{new_address}:8080{prefix}",
         username="admin",
         password=password,
         timeout=JENKINS_API_TIMEOUT,
@@ -908,38 +843,78 @@ def test_agent_reconnects_after_server_refresh(
     assert node.is_online(), f"Agent {agent_name} should be online after reconnection"
 
 
-@pytest.mark.usefixtures("ingressed_jenkins_server")
-def test_agent_traefik_ingress(
+@pytest.mark.abort_on_fail
+def test_gateway_allocates_vip_from_test_pool(gateway_endpoints: GatewayEndpoints | None):
+    """
+    Arrange: Jenkins and both Gateway API Integrators are active.
+    Act: read the Gateway status addresses.
+    Assert: each Gateway has a dynamically allocated VIP from the reserved test pool.
+    """
+    if gateway_endpoints is None:
+        pytest.skip("Gateway API ingress requires a Juju-deployed Jenkins server")
+
+    for endpoint in gateway_endpoints.all():
+        assert is_test_vip(endpoint.vip), (
+            f"Gateway {endpoint.application} has VIP {endpoint.vip!r}; expected an address "
+            "from the 198.18.0.10-198.18.0.20 test pool"
+        )
+
+
+@pytest.mark.abort_on_fail
+def test_jenkins_ui_reachable_through_gateway(gateway_endpoints: GatewayEndpoints | None):
+    """
+    Arrange: the UI Gateway is programmed with a VIP.
+    Act: request the Jenkins login page over the ingress hostname.
+    Assert: Jenkins serves the login page through the self-signed Gateway listener.
+    """
+    if gateway_endpoints is None:
+        pytest.skip("Gateway API ingress requires a Juju-deployed Jenkins server")
+
+    response = wait_for_login_page(gateway_endpoints.ui)
+
+    assert response.status_code == 200
+    assert "jenkins" in response.text.lower()
+
+
+def test_agent_gateway_ingress(
     jenkins_agent_application: str,
     jenkins_agent_requirer: str,
     juju: jubilant.Juju,
-    microk8s_juju: jubilant.Juju,
-    traefik_k8s_application: str,
+    gateway_agent_client: jenkinsapi.jenkins.Jenkins,
 ):
     """
-    Verify agent connects successfully through traefik ingress using WebSocket.
+    Verify the agent connects through the Gateway API agent-discovery route.
 
     This is the primary test for issue #165 - ensuring that jenkins-agent can
-    connect to jenkins-k8s through HTTP-only ingress (traefik) using the -webSocket flag.
+    connect to jenkins-k8s through HTTP-only ingress using the -webSocket flag.
 
     Without the -webSocket flag, the agent attempts to connect via TCP port 50000 which is not
-    routed by traefik (HTTP-only ingress), causing connection failure. With -webSocket, the
-    agent uses the same HTTP connection and successfully connects.
+    routed by an HTTP-only Gateway, causing connection failure. With -webSocket, the agent uses
+    the same HTTP connection and successfully connects.
 
-    NOTE: This test only runs on amd64 with microk8s. Non-amd64 architectures (arm64, s390x,
-    ppc64le) use Docker-based Jenkins deployment (via --use-docker flag) and automatically
-    skip this test via the traefik_k8s_application fixture.
+    Non-amd64 architectures (arm64, s390x, ppc64le) use Docker-based Jenkins deployment
+    (via --use-docker flag) and skip this test through the gateway client fixture.
 
-    arrange: jenkins-k8s with traefik ingress configured, jenkins-agent deployed with websocket_mode=true
-    act: relate agent to ingressed jenkins server
+    Networking note: the agent runs in an LXD container and, on the current
+    Canonical Kubernetes substrate, cannot route directly to the Gateway VIP
+    (gateway.py documents the full reason). The agent therefore reaches
+    jenkins-agent.local through an in-cluster L4 relay whose ClusterIP is
+    injected into the agent's /etc/hosts. The relay is a TCP byte pipe that
+    terminates no TLS, so the agent's TLS/SNI and WebSocket handshake still run
+    end-to-end against the real Gateway Envoy, which routes over the real
+    HTTPRoute to Jenkins. Every assertion below is therefore unchanged; only the
+    agent's first TCP hop is relayed rather than sent to the VIP directly.
+
+    arrange: jenkins-k8s with Gateway API agent-discovery ingress, jenkins-agent deployed
+    act: relate agent to the ingressed Jenkins server
     assert:
       - agent reaches active status (not error/blocked)
       - logs show "WebSocket connection open" (confirming WebSocket mode)
       - logs do NOT show "port:50000 is not reachable" (the bug from issue #165)
-      - agent can execute jobs successfully (functional verification)
+      - agent can execute jobs successfully through the agent-discovery Gateway
     """
-    # Relate agent to ingressed Jenkins server (if not already related)
-    logger.info("Ensuring jenkins-agent is related to ingressed jenkins-k8s...")
+    # Relate agent to the ingressed Jenkins server (if not already related).
+    logger.info("Ensuring jenkins-agent is related to the ingressed jenkins-k8s...")
     try:
         juju.integrate(jenkins_agent_requirer, jenkins_agent_application)
     except CLIError as e:
@@ -951,34 +926,26 @@ def test_agent_traefik_ingress(
     juju.wait(jubilant.all_active, timeout=WAIT_ACTIVE_TIMEOUT)
     logger.info("jenkins-agent reached active status")
 
-    # Check agent logs for WebSocket connection confirmation
-    status = juju.status()
-    model_name = status.model.name
-
-    import subprocess  # nosec: B404 - subprocess usage is safe here for juju SSH
-
+    # Check agent logs for WebSocket connection confirmation. Go through the
+    # jubilant object's cli() rather than a raw subprocess: cli() prefixes the
+    # controller-qualified --model (e.g. "concierge-lxd:<model>"), so the ssh
+    # command resolves against the agent's own controller. A bare
+    # ``juju ssh --model <short-name>`` instead resolved against whatever
+    # controller happened to be current -- and the Kubernetes fixtures switch it
+    # away from the LXD model -- so the lookup failed with "model not found".
     logger.info("Checking jenkins-agent logs for WebSocket connection...")
-    log_result = subprocess.run(  # nosec: B607, B603
-        [
-            "juju",
-            "ssh",
-            "--model",
-            model_name,
-            f"{jenkins_agent_application}/0",
-            "sudo",
-            "journalctl",
-            "-u",
-            "jenkins-agent",
-            "-n",
-            "200",
-            "--no-pager",
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
+    agent_logs = juju.cli(
+        "ssh",
+        f"{jenkins_agent_application}/0",
+        "--",
+        "sudo",
+        "journalctl",
+        "-u",
+        "jenkins-agent",
+        "-n",
+        "200",
+        "--no-pager",
     )
-
-    agent_logs = log_result.stdout
 
     # Assert WebSocket connection was established
     assert "WebSocket connection open" in agent_logs, (
@@ -994,19 +961,18 @@ def test_agent_traefik_ingress(
 
     logger.info("WebSocket connection verified in agent logs")
 
-    # Verify agent is functional by checking it's registered in Jenkins
-    # Note: When using traefik ingress, the Jenkins API access may be limited.
-    # Use a client routed through the Traefik ingress: it survives pod restarts
-    # and balancer-side readiness, unlike the module-scoped pod-IP client.
-    fresh_client = _fresh_server_client(microk8s_juju, traefik_k8s_application)
-    nodes = fresh_client.get_nodes()
+    # Verify registration and job execution through the agent-discovery Gateway.
+    nodes = gateway_agent_client.get_nodes()
     agent_nodes = [node for node in nodes.values() if jenkins_agent_application in node.name]
     assert len(agent_nodes) == 1, f"Expected one agent node, found {len(agent_nodes)}"
     agent_name = agent_nodes[0].name
-    _configure_agent_remote_fs(fresh_client, agent_name)
-    assert fresh_client.get_node(agent_name).get_config_element("remoteFS") == JENKINS_AGENT_HOME
+    _configure_agent_remote_fs(gateway_agent_client, agent_name)
+    assert (
+        gateway_agent_client.get_node(agent_name).get_config_element("remoteFS")
+        == JENKINS_AGENT_HOME
+    )
     assert_job_success(
-        client=fresh_client,
+        client=gateway_agent_client,
         agent_name=agent_name,
         test_target_label="machine",
     )
